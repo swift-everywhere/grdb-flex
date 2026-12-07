@@ -72,7 +72,7 @@ extension Database {
     /// Registers closures to be executed after the next or current
     /// transaction completes.
     ///
-    /// This method helps synchronizing the database with other resources,
+    /// This method helps synchronize the database with other resources,
     /// such as files, or system services.
     ///
     /// In the example below, a `CLLocationManager` starts monitoring a
@@ -80,7 +80,7 @@ extension Database {
     /// the database:
     ///
     /// ```swift
-    /// /// Inserts a region in the database, and start monitoring upon
+    /// /// Inserts a region in the database, and starts monitoring upon
     /// /// successful insertion.
     /// func startMonitoring(_ db: Database, region: CLRegion) throws {
     ///     // Make sure database is inside a transaction
@@ -104,10 +104,10 @@ extension Database {
     /// ```
     ///
     /// The method above won't trigger the location manager if the transaction
-    /// is eventually rollbacked (explicitly, or because of an error).
+    /// is eventually rolled back (explicitly, or because of an error).
     ///
     /// The `onCommit` and `onRollback` closures are executed in the writer
-    /// dispatch queue, serialized will all database updates.
+    /// dispatch queue, serialized with all database updates.
     ///
     /// - precondition: Database connection is not read-only.
     /// - parameter onCommit: A closure executed on transaction commit.
@@ -174,7 +174,7 @@ extension Database {
 ///         func databaseDidRollback(_ db: Database)
 ///     }
 ///
-/// First observer is added, and a transaction is started. At this point,
+/// First, an observer is added, and a transaction is started. At this point,
 /// there's not much to say:
 ///
 ///     let observer = MyObserver()
@@ -187,16 +187,16 @@ extension Database {
 ///         try db.execute(sql: "INSERT INTO document ...")
 ///
 /// The observation process starts when the statement is *compiled*:
-/// sqlite3_set_authorizer tells that the statement performs insertion into the
+/// sqlite3_set_authorizer reports that the statement performs insertion into the
 /// `document` table. Generally speaking, statements may have many effects, by
-/// the mean of foreign key actions and SQL triggers. SQLite takes care of
+/// means of foreign key actions and SQL triggers. SQLite takes care of
 /// exposing all those effects to sqlite3_set_authorizer.
 ///
 /// When the statement is *about to be executed*, the broker queries the
 /// observer.observes(eventsOfKind:) method. If it returns true, the observer is
 /// *activated*.
 ///
-/// During the statement *execution*, SQLite tells that a row has been inserted
+/// During the statement *execution*, SQLite reports that a row has been inserted
 /// through sqlite3_update_hook: the broker calls the observer.databaseDidChange(with:)
 /// method, if and only if the observer has been activated at the previous step.
 ///
@@ -204,7 +204,7 @@ extension Database {
 ///
 ///         try db.execute(sql: "SAVEPOINT foo")
 ///
-/// Statement compilation has sqlite3_set_authorizer tell that this statement
+/// Statement compilation has sqlite3_set_authorizer report that this statement
 /// begins a "foo" savepoint.
 ///
 /// After the statement *has been executed*, the broker knows that the SQLite
@@ -215,22 +215,22 @@ extension Database {
 ///
 ///         try db.execute(sql: "INSERT INTO document ...")
 ///
-/// This time, when the statement is *executed* and SQLite tells that a row has
+/// This time, when the statement is *executed* and SQLite reports that a row has
 /// been inserted, the broker buffers the change event instead of immediately
 /// notifying the activated observers. That is because the savepoint can be
-/// rollbacked, and GRDB guarantees observers that they are only notified of
+/// rolled back, and GRDB guarantees observers that they are only notified of
 /// changes that have an opportunity to be committed.
 ///
 /// The savepoint is released:
 ///
 ///         try db.execute(sql: "RELEASE SAVEPOINT foo")
 ///
-/// Statement compilation has sqlite3_set_authorizer tell that this statement
+/// Statement compilation has sqlite3_set_authorizer report that this statement
 /// releases the "foo" savepoint.
 ///
 /// After the statement *has been executed*, the broker knows that the SQLite
 /// [savepoint stack](https://www.sqlite.org/lang_savepoint.html) is now empty,
-/// and notifies the buffered changes to activated observers.
+/// and notifies activated observers of the buffered changes.
 ///
 /// Finally the transaction is committed:
 ///
@@ -239,7 +239,7 @@ extension Database {
 /// During the statement *execution*, SQLite tells the broker that the
 /// transaction is about to be committed through sqlite3_commit_hook. The broker
 /// invokes observer.databaseWillCommit(). If the observer throws an error, the
-/// broker asks SQLite to rollback the transaction. Otherwise, the broker lets
+/// broker asks SQLite to roll back the transaction. Otherwise, the broker lets
 /// the transaction complete.
 ///
 /// After the statement *has been executed*, the broker calls
@@ -297,6 +297,10 @@ class DatabaseObservationBroker {
         }
     }
     
+    /// Notifies that some changes were performed in the provided
+    /// database region.
+    ///
+    /// Support for the public ``Database/notifyChanges(in:)`` method.
     func notifyChanges(withEventsOfKind eventKinds: [DatabaseEventKind]) throws {
         // Support for stopObservingDatabaseChangesUntilNextTransaction()
         SchedulingWatchdog.current!.databaseObservationBroker = self
@@ -325,7 +329,7 @@ class DatabaseObservationBroker {
     func statementWillExecute(_ statement: Statement) {
         if !database.isReadOnly && !transactionObservations.isEmpty {
             // As statement executes, it may trigger database changes that will
-            // be notified to transaction observers. As a consequence, observers
+            // be reported to transaction observers. As a consequence, observers
             // may disable themselves with stopObservingDatabaseChangesUntilNextTransaction()
             //
             // This method takes no argument, and requires access to the "current
@@ -334,65 +338,14 @@ class DatabaseObservationBroker {
             SchedulingWatchdog.current!.databaseObservationBroker = self
             
             // Fill statementObservations with observations that are interested
-            // in the kind of database events performed by the statement, as
-            // reported by `sqlite3_set_authorizer`.
-            //
+            // in the kind of database events performed by the statement.
             // Those statementObservations will be notified of individual changes
             // in databaseWillChange() and databaseDidChange().
-            let authorizerEventKinds = statement.authorizerEventKinds
-            
-            switch authorizerEventKinds.count {
-            case 0:
-                // Statement has no effect on any database table.
-                //
-                // For example: PRAGMA foreign_keys = ON
-                statementObservations = []
-            case 1:
-                // We'll execute a simple statement without any side effect.
-                // Eventual database events will thus all have the same kind. All
-                // detabase events can be notified to interested observations.
-                //
-                // For example, if one observes all deletions in the table T, then
-                // all individual deletions of DELETE FROM T are notified:
-                let eventKind = authorizerEventKinds[0]
-                statementObservations = transactionObservations.compactMap { observation in
-                    guard observation.observes(eventsOfKind: eventKind) else {
-                        // observation is not interested
-                        return nil
-                    }
-                    
-                    // Observation will be notified of all individual events
-                    return StatementObservation(
-                        transactionObservation: observation,
-                        trackingEvents: .all)
-                }
-            default:
-                // We'll execute a complex statement with side effects performed by
-                // an SQL trigger or a foreign key action. Eventual database events
-                // may not all have the same kind: we need to filter them before
-                // notifying interested observations.
-                //
-                // For example, if DELETE FROM T1 generates deletions in T1 and T2
-                // by the mean of a foreign key action, then when one only observes
-                // deletions in T1, one must not be notified of deletions in T2:
-                statementObservations = transactionObservations.compactMap { observation in
-                    let observedEventKinds = authorizerEventKinds.filter(observation.observes)
-                    if observedEventKinds.isEmpty {
-                        // observation is not interested
-                        return nil
-                    }
-                    
-                    // Observation will only be notified of individual events
-                    // it is interested into.
-                    return StatementObservation(
-                        transactionObservation: observation,
-                        trackingEvents: .matching(
-                            observedEventKinds: observedEventKinds,
-                            authorizerEventKinds: authorizerEventKinds))
-                }
+            statementObservations = transactionObservations.compactMap { observation in
+                observation.statementObservation(for: statement)
             }
         }
-        
+
         transactionCompletion = .none
     }
     
@@ -403,7 +356,7 @@ class DatabaseObservationBroker {
         statementObservations = []
         SchedulingWatchdog.current!.databaseObservationBroker = nil
         
-        // Reset transactionCompletion before databaseDidRollback eventually
+        // Reset transactionCompletion before databaseDidRollback possibly
         // executes other statements.
         let transactionCompletion = self.transactionCompletion
         self.transactionCompletion = .none
@@ -480,7 +433,7 @@ class DatabaseObservationBroker {
         }
         
         // Reset transactionCompletion before databaseDidCommit or
-        // databaseDidRollback eventually execute other statements.
+        // databaseDidRollback possibly execute other statements.
         let transactionCompletion = self.transactionCompletion
         self.transactionCompletion = .none
         
@@ -780,33 +733,95 @@ class DatabaseObservationBroker {
         #endif
     }
     
-    /// The various SQLite transactions completions, as reported by the
+    /// The various SQLite transaction completions, as reported by the
     /// `sqlite3_commit_hook` and `sqlite3_rollback_hook` callbacks.
     fileprivate enum TransactionCompletion {
         /// Transaction state is unchanged.
         case none
         
-        /// Transaction turns committed.
+        /// Transaction is committed.
         case commit
         
-        /// Transaction turns rollbacked.
+        /// Transaction is rolled back.
         case rollback
         
-        /// Transaction turns rollbacked because a transaction observer has
+        /// Transaction is rolled back because a transaction observer has
         /// cancelled a commit by throwing an error.
         case cancelledCommit(Error)
     }
+}
+
+// MARK: - DatabaseEventObservationStrategy
+
+/// Controls which database changes are reported to a `TransactionObserver`.
+public struct DatabaseEventObservationStrategy: Sendable {
+    /// A boolean value indicating whether a ``TransactionObserver`` focuses
+    /// on database changes filtered by its
+    /// ``TransactionObserver/observes(eventsOfKind:)`` method.
+    ///
+    /// When this flag is true (the default), the only notified changes are
+    /// those performed by `DELETE`, `INSERT` and `UPDATE` statements that
+    /// are compiled and executed by GRDB. Other changes are not: changes
+    /// performed by `SELECT` statements (through a database function),
+    /// changes performed by statements compiled or executed with the SQLite
+    /// C API.
+    ///
+    /// Set this flag to false in order to be notified of all database events.
+    ///
+    /// When this flag is false, an observer prevents the
+    /// [truncate optimization](https://www.sqlite.org/lang_delete.html#the_truncate_optimization)
+    /// from being applied on all database tables.
+    public var requiresDatabaseEventKind: Bool
+    
+    /// The default strategy for observing database change events.
+    ///
+    /// In this default strategy, only the `DELETE`, `INSERT` and `UPDATE`
+    /// statements that are compiled and executed by GRDB are observed.
+    public static let `default` = DatabaseEventObservationStrategy(requiresDatabaseEventKind: true)
 }
 
 // MARK: - TransactionObserver
 
 public protocol TransactionObserver: AnyObject {
     
+    /// Controls which database changes should be reported to the observer.
+    ///
+    /// The default value is ``DatabaseEventObservationStrategy/default``,
+    /// which only detects changes performed by `DELETE`, `INSERT` and
+    /// `UPDATE` statements that are compiled and executed by GRDB.
+    ///
+    /// You can define a universal observer that observes changes performed
+    /// by `SELECT` statements (through a database function), changes
+    /// performed by statements compiled or executed with the SQLite C API,
+    /// as below:
+    ///
+    /// ```swift
+    /// // An observer that observes all database changes.
+    /// class UniversalObserver: TransactionObserver {
+    ///     var databaseEventObservationStrategy: DatabaseEventObservationStrategy {
+    ///         var strategy = DatabaseEventObservationStrategy.default
+    ///         // Don't filter on database event kind, so that we are
+    ///         // notified of changes performed through the SQLite C API:
+    ///         strategy.requiresDatabaseEventKind = false
+    ///         return strategy
+    ///     }
+    ///
+    ///     // You still have to provide an implementation for this method,
+    ///     // but it will never be called since `requiresDatabaseEventKind`
+    ///     // is false.
+    ///     func observes(eventsOfKind eventKind: DatabaseEventKind) -> Bool {
+    ///         false // ignored
+    ///     }
+    ///
+    ///     func databaseDidChange(with event: DatabaseEvent) {
+    ///         // Handle the change
+    ///     }
+    /// }
+    /// ```
+    var databaseEventObservationStrategy: DatabaseEventObservationStrategy { get }
+    
     /// Returns whether specific kinds of database changes should be notified
     /// to the observer.
-    ///
-    /// When this method returns false, database events of this kind are not
-    /// notified to the ``databaseDidChange(with:)`` method.
     ///
     /// For example:
     ///
@@ -823,6 +838,11 @@ public protocol TransactionObserver: AnyObject {
     /// prevents the
     /// [truncate optimization](https://www.sqlite.org/lang_delete.html#the_truncate_optimization)
     /// from being applied on the observed tables.
+    ///
+    /// - Note: This method is not called when the result of
+    /// ``databaseEventObservationStrategy`` has the
+    /// ``DatabaseEventObservationStrategy/requiresDatabaseEventKind``
+    /// flag set to false.
     func observes(eventsOfKind eventKind: DatabaseEventKind) -> Bool
     
     /// Called when the database was modified in some unspecified way.
@@ -831,15 +851,19 @@ public protocol TransactionObserver: AnyObject {
     /// not automatically detected. See <doc:GRDB/TransactionObserver#Dealing-with-Undetected-Changes>
     /// and ``Database/notifyChanges(in:)`` for more information.
     ///
-    /// The exact nature of changes is unknown, but they comply to the
+    /// The exact nature of changes is unknown, but they comply with the
     /// ``observes(eventsOfKind:)`` test.
     func databaseDidChange()
     
     /// Called when the database is changed by an insert, update, or
     /// delete event.
     ///
-    /// The change is pending until the current transaction ends. See
-    /// ``databaseWillCommit()-7mksu``, ``databaseDidCommit(_:)`` and
+    /// Whether this method is called or not for any given change is
+    /// controlled by ``databaseEventObservationStrategy`` and
+    /// ``observes(eventsOfKind:)``.
+    ///
+    /// The notified change is pending until the current transaction ends.
+    /// See ``databaseWillCommit()-7mksu``, ``databaseDidCommit(_:)`` and
     /// ``databaseDidRollback(_:)``.
     ///
     /// The observer has an opportunity to stop receiving further change events
@@ -855,18 +879,18 @@ public protocol TransactionObserver: AnyObject {
     
     /// Called when a transaction is about to be committed.
     ///
-    /// The transaction observer has an opportunity to rollback pending changes
+    /// The transaction observer has an opportunity to roll back pending changes
     /// by throwing an error from this method.
     ///
     /// - precondition: This method must not access the observed writer
     ///   database connection.
-    /// - throws: The eventual error that rollbacks pending changes.
+    /// - throws: The error that rolls back pending changes.
     func databaseWillCommit() throws
     
     /// Called when a transaction has been committed on disk.
     func databaseDidCommit(_ db: Database)
     
-    /// Called when a transaction has been rollbacked.
+    /// Called when a transaction has been rolled back.
     func databaseDidRollback(_ db: Database)
     
     #if SQLITE_ENABLE_PREUPDATE_HOOK
@@ -902,6 +926,11 @@ public protocol TransactionObserver: AnyObject {
 }
 
 extension TransactionObserver {
+    /// The default implementation does not observe statements.
+    public var databaseEventObservationStrategy: DatabaseEventObservationStrategy {
+        .default
+    }
+    
     /// The default implementation does nothing.
     public func databaseWillCommit() throws { }
     
@@ -967,7 +996,7 @@ final class TransactionObservation {
     let extent: Database.TransactionObservationExtent
     
     /// A disabled observation is not interested in individual database changes.
-    /// It is still interested in transactions commits & rollbacks.
+    /// It is still interested in transaction commits & rollbacks.
     var isEnabled = true
     
     private weak var weakObserver: (any TransactionObserver)?
@@ -996,7 +1025,69 @@ final class TransactionObservation {
     }
     
     func observes(eventsOfKind eventKind: DatabaseEventKind) -> Bool {
-        observer?.observes(eventsOfKind: eventKind) ?? false
+        guard let observer else {
+            return false
+        }
+        return !observer.databaseEventObservationStrategy.requiresDatabaseEventKind || observer.observes(eventsOfKind: eventKind)
+    }
+    
+    func statementObservation(for statement: Statement) -> StatementObservation? {
+        guard let observer else {
+            return nil
+        }
+        
+        if !observer.databaseEventObservationStrategy.requiresDatabaseEventKind {
+            return StatementObservation(
+                transactionObservation: self,
+                trackingEvents: .all)
+        }
+        
+        let authorizerEventKinds = statement.authorizerEventKinds
+        
+        switch authorizerEventKinds.count {
+        case 0:
+            // Statement has no effect on any database table.
+            //
+            // For example: PRAGMA foreign_keys = ON
+            return nil
+        case 1:
+            // We'll execute a simple statement without any side effect.
+            // All database events will thus have the same kind. All
+            // database events can be reported to interested observations.
+            //
+            // For example, if one observes all deletions in the table T, then
+            // all individual deletions of DELETE FROM T are notified:
+            guard observer.observes(eventsOfKind: authorizerEventKinds[0]) else {
+                // observation is not interested
+                return nil
+            }
+            
+            // Observation will be notified of all individual events
+            return StatementObservation(
+                transactionObservation: self,
+                trackingEvents: .all)
+        default:
+            // We'll execute a complex statement with side effects performed by
+            // an SQL trigger or a foreign key action. Any database events
+            // may not all have the same kind: we need to filter them before
+            // notifying interested observations.
+            //
+            // For example, if DELETE FROM T1 generates deletions in T1 and T2
+            // by the mean of a foreign key action, then when one only observes
+            // deletions in T1, one must not be notified of deletions in T2:
+            let observedEventKinds = authorizerEventKinds.filter(observer.observes)
+            if observedEventKinds.isEmpty {
+                // observation is not interested
+                return nil
+            }
+            // Observation will only be notified of individual events
+            // it is interested into.
+            return StatementObservation(
+                transactionObservation: self,
+                trackingEvents: .matching(
+                    observedEventKinds: observedEventKinds,
+                    authorizerEventKinds: authorizerEventKinds))
+        }
     }
     
     #if SQLITE_ENABLE_PREUPDATE_HOOK
@@ -1028,7 +1119,7 @@ final class TransactionObservation {
             if let observer = self.observer {
                 // Observer must not get any further notification.
                 // So we "forget" the observer before its `databaseDidCommit`
-                // implementation eventually triggers another database change.
+                // implementation possibly triggers another database change.
                 assert(weakObserver == nil, "expected observer to be stored in strongObserver")
                 strongObserver = nil
                 observer.databaseDidCommit(db)
@@ -1044,7 +1135,7 @@ final class TransactionObservation {
             if let observer = self.observer {
                 // Observer must not get any further notification.
                 // So we "forget" the observer before its `databaseDidRollback`
-                // implementation eventually triggers another database change.
+                // implementation possibly triggers another database change.
                 assert(weakObserver == nil, "expected observer to be stored in strongObserver")
                 strongObserver = nil
                 observer.databaseDidRollback(db)
@@ -1288,19 +1379,19 @@ public struct DatabasePreUpdateEvent {
     ///     ... and so forth
     public var depth: CInt { impl.depth }
     
-    /// The initial rowID of the row being changed for .Update and .Delete changes,
-    /// and nil for .Insert changes.
+    /// The initial rowID of the row being changed for .update and .delete changes,
+    /// and nil for .insert changes.
     public let initialRowID: Int64?
     
-    /// The final rowID of the row being changed for .Update and .Insert changes,
-    /// and nil for .Delete changes.
+    /// The final rowID of the row being changed for .update and .insert changes,
+    /// and nil for .delete changes.
     public let finalRowID: Int64?
     
     /// The initial database values in the row.
     ///
     /// Values appear in the same order as the columns in the table.
     ///
-    /// The result is nil if the event is an .Insert event.
+    /// The result is nil if the event is an .insert event.
     public var initialDatabaseValues: [DatabaseValue]? {
         guard kind == .update || kind == .delete else { return nil }
         return impl.initialDatabaseValues
@@ -1311,7 +1402,7 @@ public struct DatabasePreUpdateEvent {
     /// Indexes span from 0 for the leftmost column to (row.count - 1) for the
     /// rightmost column.
     ///
-    /// The result is nil if the event is an .Insert event.
+    /// The result is nil if the event is an .insert event.
     public func initialDatabaseValue(atIndex index: Int) -> DatabaseValue? {
         GRDBPrecondition(index >= 0 && index < count, "row index out of range")
         guard kind == .update || kind == .delete else { return nil }
@@ -1322,7 +1413,7 @@ public struct DatabasePreUpdateEvent {
     ///
     /// Values appear in the same order as the columns in the table.
     ///
-    /// The result is nil if the event is a .Delete event.
+    /// The result is nil if the event is a .delete event.
     public var finalDatabaseValues: [DatabaseValue]? {
         guard kind == .update || kind == .insert else { return nil }
         return impl.finalDatabaseValues
@@ -1333,7 +1424,7 @@ public struct DatabasePreUpdateEvent {
     /// Indexes span from 0 for the leftmost column to (row.count - 1) for the
     /// rightmost column.
     ///
-    /// The result is nil if the event is a .Delete event.
+    /// The result is nil if the event is a .delete event.
     public func finalDatabaseValue(atIndex index: Int) -> DatabaseValue? {
         GRDBPrecondition(index >= 0 && index < count, "row index out of range")
         guard kind == .update || kind == .insert else { return nil }
@@ -1545,6 +1636,7 @@ enum DatabaseEventPredicate {
     case all
     
     /// Filters events that match `observedEventKinds`, or are not
+    /// reported by the statement authorizer.
     ///
     /// - parameter observedEventKinds: Event kinds observed by
     ///   the TransactionObserver.
@@ -1598,13 +1690,13 @@ enum DatabaseEventPredicate {
 /// - know if there are currently active savepoints (isEmpty)
 /// - buffer database events when a savepoint is active, in order to avoid
 ///   notifying transaction observers of database events that could be
-///   rollbacked.
+///   rolled back.
 class SavepointStack {
     /// The buffered events (see DatabaseObservationBroker.databaseDidChange(with:))
     var eventsBuffer: [(event: any DatabaseEventProtocol, statementObservations: [StatementObservation])] = []
     
     /// The savepoint stack, as an array of tuples (savepointName, index in the eventsBuffer array).
-    /// Indexes let us drop rollbacked events from the event buffer.
+    /// Indexes let us drop rolled-back events from the event buffer.
     private var savepoints: [(name: String, index: Int)] = []
     
     /// If true, there is no current save point.
