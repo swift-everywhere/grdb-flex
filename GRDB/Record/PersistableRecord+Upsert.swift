@@ -77,9 +77,9 @@ extension PersistableRecord {
     /// you can further control the upsert behavior. Make sure you check
     /// <https://www.sqlite.org/lang_UPSERT.html> for detailed information.
     ///
-    /// The conflict target are the columns of the uniqueness constraint
+    /// The conflict target consists of the columns of the uniqueness constraint
     /// (primary key or unique index) that triggers the upsert. If empty, all
-    /// uniqueness constraint are considered.
+    /// uniqueness constraints are considered.
     ///
     /// The strategy controls which columns are updated in case of
     /// uniqueness constraint violation: all columns unless specified (the
@@ -262,9 +262,9 @@ extension PersistableRecord {
     /// you can further control the upsert behavior. Make sure you check
     /// <https://www.sqlite.org/lang_UPSERT.html> for detailed information.
     ///
-    /// The conflict target are the columns of the uniqueness constraint
+    /// The conflict target consists of the columns of the uniqueness constraint
     /// (primary key or unique index) that triggers the upsert. If empty, all
-    /// uniqueness constraint are considered.
+    /// uniqueness constraints are considered.
     ///
     /// The strategy controls which columns are updated in case of
     /// uniqueness constraint violation: all columns unless specified (the
@@ -383,13 +383,10 @@ extension PersistableRecord {
     func upsertWithCallbacks(_ db: Database)
     throws -> InsertionSuccess
     {
-        let (inserted, _) = try upsertAndFetchWithCallbacks(
+        try upsertWithCallbacks(
             db, onConflict: [],
             updating: .allColumns,
-            doUpdate: nil,
-            selection: [],
-            decode: { _ in /* Nothing to decode */ })
-        return inserted
+            doUpdate: nil)
     }
     
     @inlinable // allow specialization so that empty callbacks are removed
@@ -419,5 +416,29 @@ extension PersistableRecord {
         }
         didInsert(success.inserted)
         return success
+    }
+    
+    @inlinable // allow specialization so that empty callbacks are removed
+    func upsertWithCallbacks(
+        _ db: Database,
+        onConflict conflictTarget: [String],
+        updating strategy: UpsertUpdateStrategy,
+        doUpdate assignments: ((_ excluded: TableAlias<Self>) -> [ColumnAssignment])?
+    ) throws -> InsertionSuccess {
+        try willInsert(db)
+        
+        var inserted: InsertionSuccess?
+        try aroundInsert(db) {
+            inserted = try upsertWithoutCallbacks(
+                db, onConflict: conflictTarget,
+                updating: strategy, doUpdate: assignments)
+            return inserted!
+        }
+        
+        guard let inserted else {
+            try persistenceCallbackMisuse("aroundInsert")
+        }
+        didInsert(inserted)
+        return inserted
     }
 }
